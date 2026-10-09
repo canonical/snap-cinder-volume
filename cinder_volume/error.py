@@ -14,3 +14,7 @@ class NoBackendsError(CinderError):
 
 class BackendRemovalError(CinderError):
     """Removing a backend failed; the previous state was restored."""
+
+
+class TLSMaterialStashError(CinderError):
+    """Moving TLS material out of or back into snap config failed."""

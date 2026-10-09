@@ -51,6 +51,7 @@ ceph-check = "cinder_volume.ceph_check:main"
 [project.entry-points."snaphelpers.hooks"]
 install = "cinder_volume.cinder_volume:GenericCinderVolume.install_hook"
 configure = "cinder_volume.cinder_volume:GenericCinderVolume.configure_hook"
+pre-refresh = "cinder_volume.cinder_volume:GenericCinderVolume.pre_refresh_hook"
 
 
 [tool.coverage.run]
