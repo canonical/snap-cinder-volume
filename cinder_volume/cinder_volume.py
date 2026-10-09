@@ -19,18 +19,84 @@ from pathlib import Path
 
 import jinja2
 import pydantic
-from snaphelpers import Snap
+from snaphelpers import Snap, SnapCtlError
 
 from . import configuration, context, error, log, services, template
 
 ETC_CINDER = Path("etc/cinder")
 ETC_SSL_CERTS = Path("etc/ssl/certs")
 
-
 CONF = typing.TypeVar("CONF", bound=configuration.BaseConfiguration)
 ManagedFile = template.Template | context.BackendTLSMaterial
 ManagedOutput = ManagedFile | Path
 PreparedFile = tuple[ManagedFile, bytes | None]
+
+SNAP_FEATURES = {
+    "features.pure-replication-ssl-cert",
+}
+REFRESH_STASH_KEY = "tls-stash"
+REFRESH_STASHED_OPTIONS = {
+    "pure": ("replication-driver-ssl-cert",),
+}
+
+
+def set_snap_features(snap):
+    """Record the features this revision supports.
+
+    The value is the revision that wrote it, so a consumer can tell a
+    marker left behind by a newer revision after a downgrade.
+    """
+    snap.config.set({key: str(snap.revision) for key in SNAP_FEATURES})
+
+
+def stash_tls_material(snap):
+    """Move TLS material out of backend namespace before a refresh."""
+    try:
+        stash = {}
+        stashed = []
+        for backend_type, options in REFRESH_STASHED_OPTIONS.items():
+            config = snap.config.get_options(backend_type).as_dict()
+            for name, backend in (config.get(backend_type) or {}).items():
+                for option in options:
+                    value = backend.get(option)
+                    if value is None:
+                        continue
+                    stash[f"{REFRESH_STASH_KEY}.{backend_type}.{name}.{option}"] = value
+                    stashed.append(f"{backend_type}.{name}.{option}")
+        if stash:
+            # Write the stash before unsetting, so failure never loses the value.
+            snap.config.set(stash)
+            snap.config.unset(stashed)
+    except SnapCtlError as e:
+        raise error.TLSMaterialStashError("Failed to stash TLS material") from e
+
+
+def restore_tls_material(snap):
+    """Move TLS material stashed by a pre-refresh hook back to its backend."""
+    try:
+        config = snap.config.get_options(REFRESH_STASH_KEY).as_dict()
+        stash = config.get(REFRESH_STASH_KEY) or {}
+        if not stash:
+            return
+        restore = {}
+        for backend_type, backends in stash.items():
+            if backend_type not in REFRESH_STASHED_OPTIONS:
+                continue
+            configured = (
+                snap.config.get_options(backend_type).as_dict().get(backend_type) or {}
+            )
+            for name, options in backends.items():
+                if name not in configured:
+                    continue
+                for option, value in options.items():
+                    # A value set since the refresh is newer than the stash.
+                    if configured[name].get(option) is None:
+                        restore[f"{backend_type}.{name}.{option}"] = value
+        if restore:
+            snap.config.set(restore)
+        snap.config.unset([REFRESH_STASH_KEY])
+    except SnapCtlError as e:
+        raise error.TLSMaterialStashError("Failed to restore TLS material") from e
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,6 +123,7 @@ class CinderVolume(typing.Generic[CONF], abc.ABC):
     def install_hook(cls, snap: Snap) -> None:
         """Install hook for the Cinder volume snap."""
         log.setup_logging(snap.paths.common / "hooks.log")
+        set_snap_features(snap)
         try:
             cls().install(snap)
         except error.CinderError:
@@ -66,10 +133,33 @@ class CinderVolume(typing.Generic[CONF], abc.ABC):
     def configure_hook(cls, snap: Snap) -> None:
         """Configure hook for the Cinder volume snap."""
         log.setup_logging(snap.paths.common / "hooks.log")
+        set_snap_features(snap)
+        try:
+            restore_tls_material(snap)
+        except error.TLSMaterialStashError:
+            # The charm sets the option again on its next hook
+            logging.exception("Failed to restore TLS material after refresh")
         try:
             cls().configure(snap)
         except error.CinderError:
             logging.warning("Configuration not complete", exc_info=True)
+
+    @classmethod
+    def pre_refresh_hook(cls, snap: Snap) -> None:
+        """Pre-refresh hook for the Cinder volume snap."""
+        log.setup_logging(snap.paths.common / "hooks.log")
+        try:
+            stash_tls_material(snap)
+        except error.TLSMaterialStashError:
+            # Refreshing with the CA still in its backend namespace could hand
+            # it to an older revision that renders it inline, so abort. The
+            # refresh can be retried, or the CA unset to let it through.
+            logging.warning("TLS material not stashed", exc_info=True)
+            raise
+        except Exception:
+            # Last resort: a pre-refresh hook that raises aborts every refresh,
+            # including the one that would ship a fix for a broken hook
+            logging.exception("Unexpected error stashing TLS material")
 
     def install(self, snap: Snap) -> None:
         """Install the Cinder volume service."""
