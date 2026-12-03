@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import jinja2
 import pydantic
 import pytest
+import snaphelpers
 
 from cinder_volume import cinder_volume, context, error, template
 
@@ -290,6 +291,95 @@ class TestGenericCinderVolume:
 
         assert changed is True
         assert not material_file.exists()
+
+    def test_pure_replication_tls_renders_file_and_device_path(self, tmp_path, caplog):
+        """The replication CA is written to a file referenced by replication_device."""
+        service = cinder_volume.GenericCinderVolume()
+        snap = Mock()
+        snap.paths.common = tmp_path
+        material_value = "REPL_CA{{ unsafe }}"
+        device = "backend_id:target,san_ip:192.0.2.1,api_token:TOKEN,type:sync"
+        backend = context.PureBackendContext(
+            "pure01",
+            {
+                "volume_backend_name": "pure01",
+                "replication_device": device,
+                "replication_driver_ssl_cert": pydantic.SecretStr(material_value),
+            },
+        )
+        backends = context.CinderBackendContexts(["pure01"], {"pure01": backend})
+        service.render_context = Mock(return_value={"snap_paths": {"common": tmp_path}})
+        service.backend_contexts = Mock(return_value=backends)
+        service.template_files = Mock(return_value=[])
+
+        service.template(snap)
+
+        backend_dir = tmp_path / context.ETC_CINDER_D_CONF_DIR
+        material_file = backend_dir / "pure01.replication.pem"
+        rendered_config = (backend_dir / "pure01.conf").read_text()
+        assert material_file.read_text() == material_value
+        assert material_file.stat().st_mode & 0o777 == 0o640
+        assert (
+            f"replication_device = {device},"
+            f"ssl_cert_verify:true,ssl_cert_path:{material_file}"
+        ) in rendered_config
+        assert "{{ snap_paths.common }}" not in rendered_config
+        assert "replication_driver_ssl_cert" not in rendered_config
+        assert material_value not in rendered_config
+        assert material_value not in caplog.text
+
+    def test_removing_pure_replication_tls_option_removes_file(self, tmp_path):
+        """Unsetting the replication CA removes its file and the device suffix."""
+        service = cinder_volume.GenericCinderVolume()
+        snap = Mock()
+        snap.paths.common = tmp_path
+        device = "backend_id:target,san_ip:192.0.2.1,api_token:TOKEN,type:sync"
+        backend_dir = tmp_path / context.ETC_CINDER_D_CONF_DIR
+        material_file = backend_dir / "pure01.replication.pem"
+        backend_dir.mkdir(parents=True)
+        material_file.write_text("OLD_REPL_CA")
+        backend = context.PureBackendContext(
+            "pure01",
+            {"volume_backend_name": "pure01", "replication_device": device},
+        )
+        backends = context.CinderBackendContexts(["pure01"], {"pure01": backend})
+        service.render_context = Mock(return_value={"snap_paths": {"common": tmp_path}})
+        service.backend_contexts = Mock(return_value=backends)
+        service.template_files = Mock(return_value=[])
+
+        service.template(snap)
+
+        rendered_config = (backend_dir / "pure01.conf").read_text()
+        assert not material_file.exists()
+        assert f"replication_device = {device}\n" in rendered_config
+        assert "ssl_cert" not in rendered_config
+
+    def test_replication_cert_cleanup_keeps_similarly_named_primary_cert(
+        self, tmp_path
+    ):
+        """Pruning replication certs must not delete another backend's cert."""
+        service = cinder_volume.GenericCinderVolume()
+        snap = Mock()
+        snap.paths.common = tmp_path
+        name = "foo_replication"
+        backend = context.PureBackendContext(
+            name,
+            {
+                "volume_backend_name": name,
+                "driver_ssl_cert": pydantic.SecretStr("PRIMARY_CA"),
+            },
+        )
+        backends = context.CinderBackendContexts([name], {name: backend})
+        service.render_context = Mock(return_value={"snap_paths": {"common": tmp_path}})
+        service.backend_contexts = Mock(return_value=backends)
+        service.template_files = Mock(return_value=[])
+        service.setup_dirs = Mock()
+        service.start_services = Mock()
+
+        service.configure(snap)
+
+        primary = tmp_path / context.ETC_CINDER_D_CONF_DIR / f"{name}.pem"
+        assert primary.read_text() == "PRIMARY_CA"
 
     def test_removing_netapp_tls_option_removes_material_file(self, tmp_path):
         """Removing one NetApp TLS value should unlink its managed file."""
@@ -1316,3 +1406,248 @@ class TestGenericCinderVolume:
         )
 
         assert "cluster = cinder-cluster-a" not in rendered
+
+
+class TestSnapFeatures:
+    """Hooks advertise snap features, bound to the revision that set them."""
+
+    REVISION = "1234"
+
+    def _snap(self, tmp_path, revision=REVISION):
+        snap = Mock()
+        snap.paths.common = tmp_path
+        snap.revision = revision
+        snap.config.get_options.return_value.as_dict.return_value = {}
+        return snap
+
+    @pytest.mark.parametrize("hook", ["install_hook", "configure_hook"])
+    def test_hooks_advertise_pure_replication_ssl_cert(self, hook, tmp_path):
+        """Charms compare this value with the installed snap revision."""
+        snap = self._snap(tmp_path)
+        with (
+            patch.object(cinder_volume.GenericCinderVolume, "install"),
+            patch.object(cinder_volume.GenericCinderVolume, "configure"),
+        ):
+            getattr(cinder_volume.GenericCinderVolume, hook)(snap)
+
+        snap.config.set.assert_any_call(
+            {"features.pure-replication-ssl-cert": self.REVISION}
+        )
+
+    @pytest.mark.parametrize("hook", ["install_hook", "configure_hook"])
+    def test_features_advertised_when_configuration_incomplete(self, hook, tmp_path):
+        """The marker is set even before the snap is fully configured."""
+        snap = self._snap(tmp_path)
+        with (
+            patch.object(
+                cinder_volume.GenericCinderVolume,
+                "install",
+                side_effect=error.CinderError("incomplete"),
+            ),
+            patch.object(
+                cinder_volume.GenericCinderVolume,
+                "configure",
+                side_effect=error.CinderError("incomplete"),
+            ),
+        ):
+            getattr(cinder_volume.GenericCinderVolume, hook)(snap)
+
+        snap.config.set.assert_any_call(
+            {"features.pure-replication-ssl-cert": self.REVISION}
+        )
+
+    @pytest.mark.parametrize(
+        "revision, expected",
+        [("1234", "1234"), (158, "158"), ("x1", "x1")],
+        ids=["store", "numeric", "try"],
+    )
+    def test_marker_is_revision_string(self, tmp_path, revision, expected):
+        """The value is always a string, including for snap try revisions."""
+        snap = self._snap(tmp_path, revision)
+        cinder_volume.set_snap_features(snap)
+
+        snap.config.set.assert_called_once_with(
+            {"features.pure-replication-ssl-cert": expected}
+        )
+        assert isinstance(
+            snap.config.set.call_args.args[0]["features.pure-replication-ssl-cert"], str
+        )
+
+
+def _snapctl_error():
+    """A SnapCtlError as snaphelpers raises it for a failed snapctl call."""
+    return snaphelpers.SnapCtlError(Mock(returncode=1), b"snapctl failed")
+
+
+def _snap_with_config(tmp_path, config):
+    """A snap mock whose get_options returns slices of a nested config."""
+    snap = Mock()
+    snap.paths.common = tmp_path
+    snap.config.get_options.side_effect = lambda *keys: Mock(
+        as_dict=Mock(return_value={k: config[k] for k in keys if k in config})
+    )
+    return snap
+
+
+class TestRefreshTLSStash:
+    """TLS material is kept away from older revisions during a refresh."""
+
+    BACKEND = {
+        "volume-backend-name": "pure01",
+        "san-ip": "10.0.0.1",
+        "pure-api-token": "token",
+    }
+    CA_KEY = "replication-driver-ssl-cert"
+
+    def test_stash_moves_ca_out_of_backend_namespace(self, tmp_path):
+        """The CA goes to tls-stash and is unset from pure.<backend>."""
+        snap = _snap_with_config(
+            tmp_path, {"pure": {"pure01": {**self.BACKEND, self.CA_KEY: "CA"}}}
+        )
+
+        cinder_volume.stash_tls_material(snap)
+
+        snap.config.set.assert_called_once_with(
+            {f"tls-stash.pure.pure01.{self.CA_KEY}": "CA"}
+        )
+        snap.config.unset.assert_called_once_with([f"pure.pure01.{self.CA_KEY}"])
+        calls = [c[0] for c in snap.config.mock_calls if c[0] in ("set", "unset")]
+        assert calls == ["set", "unset"]
+
+    def test_stash_without_ca_changes_nothing(self, tmp_path):
+        """Backends without TLS material leave snap config alone."""
+        snap = _snap_with_config(tmp_path, {"pure": {"pure01": self.BACKEND}})
+
+        cinder_volume.stash_tls_material(snap)
+
+        snap.config.set.assert_not_called()
+        snap.config.unset.assert_not_called()
+
+    def test_restore_moves_ca_back_and_clears_stash(self, tmp_path):
+        """A revision that knows the stash puts the CA back where it was."""
+        snap = _snap_with_config(
+            tmp_path,
+            {
+                "pure": {"pure01": self.BACKEND},
+                "tls-stash": {"pure": {"pure01": {self.CA_KEY: "CA"}}},
+            },
+        )
+
+        cinder_volume.restore_tls_material(snap)
+
+        snap.config.set.assert_called_once_with({f"pure.pure01.{self.CA_KEY}": "CA"})
+        snap.config.unset.assert_called_once_with(["tls-stash"])
+
+    def test_restore_skips_removed_backends_and_newer_values(self, tmp_path):
+        """Stale entries are dropped; a value set since the refresh wins."""
+        snap = _snap_with_config(
+            tmp_path,
+            {
+                "pure": {"pure01": {**self.BACKEND, self.CA_KEY: "NEW"}},
+                "tls-stash": {
+                    "pure": {
+                        "pure01": {self.CA_KEY: "OLD"},
+                        "gone": {self.CA_KEY: "CA"},
+                    }
+                },
+            },
+        )
+
+        cinder_volume.restore_tls_material(snap)
+
+        snap.config.set.assert_not_called()
+        snap.config.unset.assert_called_once_with(["tls-stash"])
+
+    def test_restore_without_stash_changes_nothing(self, tmp_path):
+        """Ordinary configure runs do not touch snap config."""
+        snap = _snap_with_config(tmp_path, {"pure": {"pure01": self.BACKEND}})
+
+        cinder_volume.restore_tls_material(snap)
+
+        snap.config.set.assert_not_called()
+        snap.config.unset.assert_not_called()
+
+    def test_pre_refresh_hook_aborts_when_stash_fails(self, tmp_path):
+        """A failed snapctl call aborts the refresh instead of exposing the CA."""
+        snap = Mock()
+        snap.paths.common = tmp_path
+        snap.config.get_options.side_effect = _snapctl_error()
+
+        with pytest.raises(error.TLSMaterialStashError):
+            cinder_volume.GenericCinderVolume.pre_refresh_hook(snap)
+
+    def test_pre_refresh_hook_survives_unexpected_errors(self, tmp_path):
+        """A bug must not abort every refresh, including the one fixing it."""
+        snap = Mock()
+        snap.paths.common = tmp_path
+        snap.config.get_options.side_effect = RuntimeError("snapctl failed")
+
+        cinder_volume.GenericCinderVolume.pre_refresh_hook(snap)
+
+    def test_configure_hook_restores_before_configuring(self, tmp_path):
+        """The CA is back in place before the backend is rendered."""
+        snap = _snap_with_config(
+            tmp_path,
+            {
+                "pure": {"pure01": self.BACKEND},
+                "tls-stash": {"pure": {"pure01": {self.CA_KEY: "CA"}}},
+            },
+        )
+        order = []
+        snap.config.set.side_effect = lambda options: order.append(("set", options))
+
+        with patch.object(
+            cinder_volume.GenericCinderVolume,
+            "configure",
+            side_effect=lambda snap: order.append(("configure", None)),
+        ):
+            cinder_volume.GenericCinderVolume.configure_hook(snap)
+
+        restored = ("set", {f"pure.pure01.{self.CA_KEY}": "CA"})
+        assert order.index(restored) < order.index(("configure", None))
+
+    def test_configure_hook_continues_when_restore_fails(self, tmp_path):
+        """A failed restore must not stop the backend from being configured."""
+        snap = Mock()
+        snap.paths.common = tmp_path
+        snap.config.get_options.side_effect = _snapctl_error()
+
+        with patch.object(cinder_volume.GenericCinderVolume, "configure") as configure:
+            cinder_volume.GenericCinderVolume.configure_hook(snap)
+
+        configure.assert_called_once_with(snap)
+
+    def test_configure_hook_surfaces_unexpected_errors(self, tmp_path):
+        """Only snapctl failures are tolerated; bugs fail the hook."""
+        snap = Mock()
+        snap.paths.common = tmp_path
+        snap.config.get_options.side_effect = RuntimeError("bug")
+
+        with (
+            patch.object(cinder_volume.GenericCinderVolume, "configure"),
+            pytest.raises(RuntimeError),
+        ):
+            cinder_volume.GenericCinderVolume.configure_hook(snap)
+
+    @pytest.mark.parametrize("function", ["stash_tls_material", "restore_tls_material"])
+    def test_snapctl_failures_raise_stash_error(self, tmp_path, function):
+        """Failed snapctl calls are reported as TLSMaterialStashError."""
+        snap = Mock()
+        snap.paths.common = tmp_path
+        snap.config.get_options.side_effect = _snapctl_error()
+
+        with pytest.raises(error.TLSMaterialStashError):
+            getattr(cinder_volume, function)(snap)
+
+    def test_pre_refresh_hook_is_registered(self):
+        """The pre-refresh hook is generated from this entry point."""
+        import tomllib
+
+        pyproject = Path(__file__).parents[1] / "pyproject.toml"
+        hooks = tomllib.loads(pyproject.read_text())["project"]["entry-points"][
+            "snaphelpers.hooks"
+        ]
+
+        assert hooks["pre-refresh"] == (
+            "cinder_volume.cinder_volume:GenericCinderVolume.pre_refresh_hook"
+        )
